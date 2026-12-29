@@ -1,0 +1,50 @@
+name: release
+
+# A tag like v1.0.0 makes the installer, tries it, and puts it on the releases page.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+      - name: Version
+        run: |
+          $version = (Select-String -Path pyproject.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") { throw "The tag is $env:GITHUB_REF_NAME and pyproject.toml says $version" }
+          "VERSION=$version" >> $env:GITHUB_ENV
+      - run: uv sync --locked --group build
+      - name: Test
+        run: uv run --no-sync pytest -q -n 4
+      - name: Swoop.exe
+        run: uv run --no-sync pyinstaller packaging/swoop.spec --noconfirm --log-level WARN
+      - name: Installer
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DVersion=$env:VERSION" packaging\swoop.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Install it, check every part, remove it
+        run: |
+          $app = "$env:RUNNER_TEMP\Swoop test"
+          Start-Process -Wait "dist\Swoop-Setup-$env:VERSION.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$app`""
+          $check = Start-Process -Wait -PassThru "$app\Swoop.exe" -ArgumentList 'selfcheck', "$env:RUNNER_TEMP\check.txt"
+          Get-Content "$env:RUNNER_TEMP\check.txt"
+          if ($check.ExitCode) { throw 'A part is missing' }
+          Start-Process -Wait "$app\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES'
+      - name: Release
+        if: github.ref_type == 'tag'
+        run: gh release create $env:GITHUB_REF_NAME "dist/Swoop-Setup-$env:VERSION.exe" --title "Swoop $env:VERSION" --notes-file CHANGELOG.md --verify-tag
